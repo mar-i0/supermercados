@@ -1,180 +1,266 @@
 """
 Scraper de Dia España.
 
-Estrategia:
-  1. Obtiene session_id y cart_id del HTML de la homepage (inyectados por SSR)
-  2. Pagina la API de búsqueda: GET /api/v1/search-back/search?q=de&pageSize=30&currentPage=N
-  3. Extrae productos de search_items con precios completos
+Estrategia (descubierta por interceptación de red):
+  1. Playwright lanza Google Chrome real (channel="chrome") en headless.
+  2. Se navega a la homepage para inicializar la sesión.
+  3. Para cada página de búsqueda (/search?q=de&page=N), los productos
+     vienen inyectados por SSR (Vike) en el HTML — no se necesitan
+     llamadas adicionales a la API ni gestión manual de sesión.
+  4. Se extraen productos del DOM con el selector .search-product-card.
 
-El endpoint requiere los headers session_id y cart_id de una sesión anónima
-que se obtiene automáticamente al cargar la homepage.
+URL de búsqueda:
+  https://www.dia.es/search?q=de&page=N
 
-~4500 productos, ~152 páginas, sin autenticación de usuario.
+Estructura de producto (DOM):
+  href  → /{cat}/{subcat}/p/{sku_id}   (categoría + ID)
+  .search-product-card__product-name   → nombre
+  .search-product-card__active-price   → "3,95 €"
+  .search-product-card__price-per-unit → "(5,27 €/100 ML.)"
+  img[src]                             → /product_images/{id}/{id}_ISO_0_ES.jpg
+
+~4500 productos, ~153 páginas.
+Requiere: pip install playwright && playwright install chrome
 """
 
 import asyncio
 import logging
 import re
-import json
 from typing import AsyncIterator
-
-import httpx
 
 from .base import BaseScraper, ProductSnapshot
 
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://www.dia.es"
-RATE_LIMIT_SECONDS = 0.5
-PAGE_SIZE = 30
-# Query con alta cobertura (~4500 de ~9800 en sitemap - el resto son variantes de pack)
 SEARCH_QUERY = "de"
+RATE_LIMIT_SECONDS = 0.5
 
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    ),
-    "Accept": "application/json, text/plain, */*",
-    "Accept-Language": "es-ES,es;q=0.9",
-    "Referer": "https://www.dia.es/",
-    "x-locale": "es",
-}
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+
+# JS que extrae datos de producto del DOM de la página de búsqueda
+_EXTRACT_PRODUCTS_JS = """() => {
+    const cards = document.querySelectorAll('.search-product-card');
+    return Array.from(cards).map(card => {
+        const link = card.querySelector('a[href*="/p/"]');
+        const href = link ? link.getAttribute('href') : '';
+
+        const name = card.querySelector('.search-product-card__product-name')
+            ?.textContent.trim() || '';
+        const priceText = card.querySelector('.search-product-card__active-price')
+            ?.textContent.trim() || '';
+        const unitText = card.querySelector('.search-product-card__price-per-unit')
+            ?.textContent.trim() || '';
+
+        const img = card.querySelector('img');
+        const imgSrc = img ? (img.getAttribute('src') || '') : '';
+
+        return {href, name, priceText, unitText, imgSrc};
+    });
+}"""
+
+
+def _parse_price(text: str) -> float:
+    """'3,95\xa0€' → 3.95"""
+    cleaned = re.sub(r"[€\s\xa0]", "", str(text)).replace(",", ".")
+    try:
+        return float(cleaned)
+    except ValueError:
+        return 0.0
+
+
+def _parse_unit_price(text: str) -> tuple[float, str]:
+    """'(5,27 €/100 ML.)' → (5.27, '100 ML.')"""
+    m = re.search(r"([\d,.]+)\s*€\s*/\s*(.+?)[\s)]*$", text.strip("() "))
+    if m:
+        try:
+            price = float(m.group(1).replace(",", "."))
+            unit = m.group(2).strip().rstrip(")")
+            return price, unit
+        except ValueError:
+            pass
+    return 0.0, ""
+
+
+def _parse_product(raw: dict) -> ProductSnapshot | None:
+    try:
+        href = raw.get("href", "")
+        # href: /{cat}/{subcat}/p/{sku_id}
+        parts = href.strip("/").split("/")
+        if "p" not in parts:
+            return None
+        p_idx = parts.index("p")
+        external_id = parts[p_idx + 1] if p_idx + 1 < len(parts) else ""
+        category = parts[0].replace("-", " ").title() if p_idx > 0 else ""
+        subcategory = parts[1].replace("-", " ").title() if p_idx > 1 else ""
+
+        if not external_id:
+            return None
+
+        name = raw.get("name", "").strip()
+        if not name:
+            return None
+
+        price = _parse_price(raw.get("priceText", ""))
+        unit_price, unit_size = _parse_unit_price(raw.get("unitText", ""))
+        if not unit_price:
+            unit_price = price
+
+        img_src = raw.get("imgSrc", "").split("?")[0]  # quitar ?imwidth=...
+        if img_src.startswith("/"):
+            thumbnail = BASE_URL + img_src
+        else:
+            thumbnail = f"{BASE_URL}/product_images/{external_id}/{external_id}_ISO_0_ES.jpg"
+
+        # IDs con 'P' son packs (ej: 130063P6, 5716P6)
+        is_pack = not external_id.isdigit() and "P" in external_id.upper()
+
+        return ProductSnapshot(
+            product_id=f"dia_{external_id}",
+            supermarket="dia",
+            external_id=external_id,
+            name=name,
+            slug=href,
+            category_name=category,
+            subcategory_name=subcategory,
+            price=price,
+            unit_price=unit_price,
+            unit_size=unit_size,
+            is_new=False,
+            is_pack=is_pack,
+            thumbnail_url=thumbnail,
+            store_id="online",
+        )
+    except (KeyError, TypeError, ValueError, IndexError) as e:
+        logger.warning("[dia] Error parseando: %s — %s", raw.get("name"), e)
+        return None
 
 
 class DiaClient(BaseScraper):
     """
     Scraper asíncrono para Dia España.
 
-    Obtiene sesión anónima de la homepage y luego pagina
-    la API de búsqueda para extraer todo el catálogo.
+    Usa Google Chrome (headless) para extraer productos del HTML SSR
+    de las páginas de búsqueda, sin necesidad de gestionar sesiones
+    ni headers especiales.
+
+    Requiere Google Chrome instalado en el sistema.
     """
 
     supermarket = "dia"
 
-    def __init__(self):
-        self._client: httpx.AsyncClient | None = None
-        self._session_id: str = ""
-        self._cart_id: str = ""
+    def __init__(self, headless: bool = True):
+        self._headless = headless
+        self._playwright = None
+        self._browser = None
+        self._page = None
 
     async def __aenter__(self):
-        self._client = httpx.AsyncClient(
-            base_url=BASE_URL,
-            headers=HEADERS,
-            timeout=30.0,
-            follow_redirects=True,
+        try:
+            from playwright.async_api import async_playwright  # noqa: F401
+        except ImportError:
+            raise RuntimeError(
+                "playwright no está instalado. "
+                "Ejecuta: pip install playwright && playwright install chrome"
+            )
+
+        from playwright.async_api import async_playwright
+
+        logger.info("[dia] Iniciando Chrome (headless=%s)...", self._headless)
+        self._playwright = await async_playwright().start()
+        self._browser = await self._playwright.chromium.launch(
+            channel="chrome",
+            headless=self._headless,
+            args=[
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+                "--disable-blink-features=AutomationControlled",
+            ],
         )
-        await self._init_session()
+        context = await self._browser.new_context(
+            user_agent=USER_AGENT,
+            locale="es-ES",
+            extra_http_headers={"Accept-Language": "es-ES,es;q=0.9"},
+        )
+        await context.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+        )
+        self._page = await context.new_page()
+
+        logger.info("[dia] Cargando homepage para inicializar sesión...")
+        await self._page.goto(BASE_URL, wait_until="domcontentloaded", timeout=60_000)
+        await self._page.wait_for_timeout(2_000)
+        logger.info("[dia] Sesión lista.")
         return self
 
     async def __aexit__(self, *_):
-        if self._client:
-            await self._client.aclose()
+        if self._page:
+            await self._page.context.close()
+        if self._browser:
+            await self._browser.close()
+        if self._playwright:
+            await self._playwright.stop()
 
-    async def _init_session(self):
-        """
-        Carga la homepage para obtener session_id y cart_id del INITIAL_STATE
-        inyectado por el SSR de Vike (vite-plugin-ssr).
-        """
-        resp = await self._client.get("/")
-        html = resp.text
+    async def _load_search_page(self, page_num: int) -> list[dict]:
+        """Navega a la página de búsqueda y extrae productos del DOM."""
+        url = f"{BASE_URL}/search?q={SEARCH_QUERY}&page={page_num}"
+        await self._page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+        await self._page.wait_for_timeout(1_500)
+        return await self._page.evaluate(_EXTRACT_PRODUCTS_JS)
 
-        # El INITIAL_STATE viene inyectado en un <script> como JSON
-        # con valores "!undefined" que hay que limpiar
-        scripts = re.findall(r'<script[^>]*>([\s\S]+?)</script>', html)
-        for script in scripts:
-            if "INITIAL_STATE" in script and "session_id" in script:
-                cleaned = script.replace('"!undefined"', 'null').replace('!undefined', 'null')
-                start = cleaned.find('{')
-                if start == -1:
-                    continue
-                try:
-                    data = json.loads(cleaned[start:])
-                    state = data.get("INITIAL_STATE", {})
-                    ssr_headers = state.get("config", {}).get("ssrHeaders", {})
-                    self._session_id = ssr_headers.get("session_id", "")
-                    self._cart_id = ssr_headers.get("cart_id", "")
-                    logger.info(
-                        "[dia] Sesión iniciada: session_id=%s...", self._session_id[:8]
-                    )
-                    return
-                except (json.JSONDecodeError, KeyError):
-                    continue
-
-        logger.warning("[dia] No se pudo obtener session_id del HTML")
-
-    def _api_headers(self) -> dict:
-        return {
-            "session_id": self._session_id,
-            "cart_id": self._cart_id,
-            "x-locale": "es",
-        }
-
-    def _parse_product(self, raw: dict) -> ProductSnapshot | None:
-        try:
-            prices = raw.get("prices", {})
-            price = float(prices.get("price") or 0)
-            unit_price = float(prices.get("price_per_unit") or price or 0)
-            measure_unit = prices.get("measure_unit", "")
-            external_id = str(raw["sku_id"])
-            url = raw.get("url", "")
-
-            # La URL tiene el formato: /{categoria}/{subcategoria}/p/{sku}
-            parts = url.strip("/").split("/")
-            category = parts[0].replace("-", " ").title() if len(parts) > 0 else ""
-            subcategory = parts[1].replace("-", " ").title() if len(parts) > 1 else ""
-
-            return ProductSnapshot(
-                product_id=f"dia_{external_id}",
-                supermarket="dia",
-                external_id=external_id,
-                name=raw.get("display_name", ""),
-                slug=url,
-                category_name=raw.get("l1_category_description") or category,
-                subcategory_name=raw.get("l2_category_description") or subcategory,
-                price=price,
-                unit_price=unit_price,
-                unit_size=measure_unit,
-                is_new=False,
-                is_pack="P" in external_id.upper() or raw.get("brand_type") == "pack",
-                thumbnail_url=f"{BASE_URL}/product_images/{external_id}/{external_id}_ISO_0_ES.jpg",
-                store_id="online",
-            )
-        except (KeyError, TypeError, ValueError) as e:
-            logger.warning("[dia] Error parseando producto %s: %s", raw.get("sku_id"), e)
-            return None
+    async def _get_total_pages(self) -> int:
+        """Extrae el total de páginas del HTML de la primera página."""
+        html = await self._page.content()
+        m = re.search(r'"total_pages"\s*:\s*(\d+)', html)
+        if m:
+            return int(m.group(1))
+        # Fallback: buscar total_items y calcular
+        m2 = re.search(r'"total_items"\s*:\s*(\d+)', html)
+        if m2:
+            total = int(m2.group(1))
+            if total > 0:
+                return (total + 29) // 30
+        logger.warning("[dia] No se pudo obtener total_pages, usando 200 como límite")
+        return 200
 
     async def iter_all_products(self) -> AsyncIterator[ProductSnapshot]:
-        """Itera todo el catálogo paginando la API de búsqueda."""
-        assert self._client, "Usar dentro de 'async with DiaClient()'"
+        """Itera todo el catálogo paginando las páginas de búsqueda."""
+        assert self._page, "Usar dentro de 'async with DiaClient()'"
 
-        # Primera llamada para saber cuántas páginas hay
-        first = await self._search_page(1)
-        pagination = first.get("pagination", {})
-        total_pages = pagination.get("total_pages", 1)
-        total_items = first.get("total_items", 0)
-        logger.info("[dia] %d productos en %d páginas", total_items, total_pages)
+        # Primera página
+        items = await self._load_search_page(1)
+        total_pages = await self._get_total_pages()
+        logger.info("[dia] %d páginas de búsqueda a procesar", total_pages)
 
-        for item in first.get("search_items", []):
-            p = self._parse_product(item)
-            if p:
-                yield p
+        seen: set[str] = set()
+        total_count = 0
 
-        for page in range(2, total_pages + 1):
+        def yield_items(raw_items: list[dict]):
+            nonlocal total_count
+            result = []
+            for raw in raw_items:
+                p = _parse_product(raw)
+                if p and p.external_id not in seen:
+                    seen.add(p.external_id)
+                    total_count += 1
+                    result.append(p)
+            return result
+
+        for p in yield_items(items):
+            yield p
+
+        for page_num in range(2, total_pages + 1):
             await asyncio.sleep(RATE_LIMIT_SECONDS)
-            data = await self._search_page(page)
-            for item in data.get("search_items", []):
-                p = self._parse_product(item)
-                if p:
-                    yield p
-            if page % 20 == 0:
-                logger.info("[dia] Página %d/%d", page, total_pages)
+            items = await self._load_search_page(page_num)
+            if not items:
+                logger.info("[dia] Página %d vacía, fin de catálogo", page_num)
+                break
+            for p in yield_items(items):
+                yield p
+            if page_num % 20 == 0:
+                logger.info("[dia] Página %d/%d — %d productos únicos", page_num, total_pages, total_count)
 
-    async def _search_page(self, page: int) -> dict:
-        resp = await self._client.get(
-            "/api/v1/search-back/search",
-            params={"q": SEARCH_QUERY, "pageSize": PAGE_SIZE, "currentPage": page},
-            headers=self._api_headers(),
-        )
-        resp.raise_for_status()
-        return resp.json()
+        logger.info("[dia] Total: %d productos únicos", total_count)
