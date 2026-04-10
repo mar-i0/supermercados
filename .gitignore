@@ -1,0 +1,16 @@
+# Entorno
+.env
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Bases de datos antiguas / temporales
+mercadona.db.old
+mercadona.db.old.2
+dia.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# supermercados.db SÍ se incluye en el repo (datos para Render)
